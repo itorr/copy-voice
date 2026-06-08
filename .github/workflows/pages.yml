@@ -1,0 +1,32 @@
+name: Deploy Pages
+
+on:
+    push:
+        branches: ["main"]
+        paths:
+            - "html/**"
+            - ".github/workflows/pages.yml"
+    workflow_dispatch:
+
+jobs:
+    deploy:
+        runs-on: ubuntu-latest
+        steps:
+            - uses: actions/checkout@v4
+            - uses: actions/setup-node@v4
+              with:
+                  node-version: "20"
+                  cache: "npm"
+                  cache-dependency-path: html/package-lock.json
+            - name: Install Dependencies
+              working-directory: html
+              run: npm ci
+            - name: Build Site
+              working-directory: html
+              run: npm run build
+            - name: Deploy to Cloudflare Pages
+              uses: cloudflare/wrangler-action@v3
+              with:
+                  apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+                  accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+                  command: pages deploy html/dist --project-name copy-voice

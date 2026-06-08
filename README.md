@@ -92,3 +92,38 @@ Windows 下：
 2. 重复复制同一段文本不朗读
 
 - 当前版本会去重，避免连续重复播报相同文本
+
+## 软件主页
+
+- 前端工程目录：`html`
+- 技术栈：Vite + 原生 HTML/CSS/JS
+- 页面功能：自动读取 GitHub 最新 Release 附件并展示下载按钮
+
+本地运行前端：
+
+```bash
+cd html
+npm install
+npm run dev
+```
+
+本地打包前端：
+
+```bash
+cd html
+npm run build
+```
+
+## 自动化流程
+
+- Rust 自动编译检查：`.github/workflows/ci.yml`
+- 前端自动打包检查：`.github/workflows/ci.yml`
+- 打标签自动构建并发布二进制：`.github/workflows/release.yml`
+- 推送 `main` 自动部署 Cloudflare Pages：`.github/workflows/pages.yml`
+
+### Cloudflare Pages 需要配置的 GitHub Secrets
+
+- `CLOUDFLARE_API_TOKEN`
+- `CLOUDFLARE_ACCOUNT_ID`
+
+项目名当前固定为：`copy-voice`。

@@ -1,0 +1,40 @@
+name: Release Build
+
+on:
+    push:
+        tags:
+            - "v*"
+
+jobs:
+    build-and-release:
+        name: Build ${{ matrix.os }}
+        runs-on: ${{ matrix.os }}
+        strategy:
+            fail-fast: false
+            matrix:
+                include:
+                    - os: ubuntu-latest
+                      archive_cmd: tar -czf copy-voice-linux-x64.tar.gz -C target/release copy-voice
+                      upload_asset: copy-voice-linux-x64.tar.gz
+                    - os: macos-latest
+                      archive_cmd: tar -czf copy-voice-macos.tar.gz -C target/release copy-voice
+                      upload_asset: copy-voice-macos.tar.gz
+                    - os: windows-latest
+                      archive_cmd: powershell -Command "Compress-Archive -Path target/release/copy-voice.exe -DestinationPath copy-voice-windows-x64.zip -Force"
+                      upload_asset: copy-voice-windows-x64.zip
+
+        steps:
+            - uses: actions/checkout@v4
+            - uses: dtolnay/rust-toolchain@stable
+            - name: Build Binary
+              run: cargo build --release
+            - name: Package Binary
+              run: ${{ matrix.archive_cmd }}
+            - name: Upload Release Asset
+              uses: softprops/action-gh-release@v2
+              with:
+                  files: ${{ matrix.upload_asset }}
+                  draft: false
+                  prerelease: false
+              env:
+                  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

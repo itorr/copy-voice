@@ -17,7 +17,10 @@ use std::time::Duration;
 use tray_icon::menu::{
 	CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu,
 };
-use tray_icon::{Icon, TrayIconBuilder};
+use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use winit::application::ApplicationHandler;
+use winit::event::StartCause;
+use winit::event_loop::{ActiveEventLoop, EventLoop};
 
 const POLL_INTERVAL_MS: u64 = 350;
 const OPEN_URL: &str = "https://copy-voice.magiconch.com/?from=shell";
@@ -74,6 +77,18 @@ struct MenuRefs {
 	quit_item: MenuItem,
 }
 
+#[derive(Debug)]
+enum UserEvent {
+	Tray(TrayIconEvent),
+	Menu(tray_icon::menu::MenuEvent),
+}
+
+struct TrayApp {
+	shared: Shared,
+	tray_icon: Option<TrayIcon>,
+	menu_refs: Option<MenuRefs>,
+}
+
 enum Playback {
 	Process(Child),
 	BaiduAudio {
@@ -124,26 +139,116 @@ fn main() {
 }
 
 fn run_tray(shared: Shared) -> Result<(), String> {
-	let (tray_menu, refs) = build_menu(&shared)?;
-	let icon = build_temp_icon()?;
-
-	let _tray_icon = TrayIconBuilder::new()
-		.with_menu(Box::new(tray_menu.clone()))
-		.with_tooltip("copy-voice")
-		.with_icon(icon)
-		.with_title("copy-voice")
+	let event_loop = EventLoop::<UserEvent>::with_user_event()
 		.build()
 		.map_err(|e| e.to_string())?;
 
-	print_snapshot("托盘启动", &shared);
+	let proxy = event_loop.create_proxy();
+	TrayIconEvent::set_event_handler(Some(move |event| {
+		let _ = proxy.send_event(UserEvent::Tray(event));
+	}));
 
-	while shared.running.load(Ordering::SeqCst) {
-		if let Ok(event) = MenuEvent::receiver().recv_timeout(Duration::from_millis(250)) {
-			handle_menu_event(&shared, &refs, event.id);
+	let proxy = event_loop.create_proxy();
+	MenuEvent::set_event_handler(Some(move |event| {
+		let _ = proxy.send_event(UserEvent::Menu(event));
+	}));
+
+	let mut app = TrayApp {
+		shared,
+		tray_icon: None,
+		menu_refs: None,
+	};
+
+	event_loop.run_app(&mut app).map_err(|e| e.to_string())
+}
+
+impl ApplicationHandler<UserEvent> for TrayApp {
+	fn resumed(&mut self, _event_loop: &ActiveEventLoop) {}
+
+	fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
+		if cause != StartCause::Init {
+			return;
+		}
+
+		let (tray_menu, refs) = match build_menu(&self.shared) {
+			Ok(v) => v,
+			Err(err) => {
+				eprintln!("构建菜单失败: {err}");
+				event_loop.exit();
+				return;
+			}
+		};
+
+		let icon = match build_temp_icon() {
+			Ok(v) => v,
+			Err(err) => {
+				eprintln!("构建图标失败: {err}");
+				event_loop.exit();
+				return;
+			}
+		};
+
+		let mut tray_builder = TrayIconBuilder::new()
+			.with_menu(Box::new(tray_menu.clone()))
+			.with_tooltip("copy-voice")
+			.with_icon(icon)
+			.with_title("copy-voice");
+
+		#[cfg(target_os = "macos")]
+		{
+			tray_builder = tray_builder.with_icon_as_template(true);
+		}
+
+		match tray_builder.build() {
+			Ok(tray_icon) => {
+				self.tray_icon = Some(tray_icon);
+				self.menu_refs = Some(refs);
+				print_snapshot("托盘启动", &self.shared);
+			}
+			Err(err) => {
+				eprintln!("托盘初始化失败: {err}");
+				event_loop.exit();
+				return;
+			}
+		}
+
+		#[cfg(target_os = "macos")]
+		{
+			use objc2_core_foundation::CFRunLoop;
+
+			let rl = CFRunLoop::main().expect("主线程 runloop 不可用");
+			rl.wake_up();
 		}
 	}
 
-	Ok(())
+	fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
+		match event {
+			UserEvent::Menu(menu_event) => {
+				if let Some(refs) = &self.menu_refs {
+					handle_menu_event(&self.shared, refs, menu_event.id);
+				}
+			}
+			UserEvent::Tray(_tray_event) => {}
+		}
+
+		if !self.shared.running.load(Ordering::SeqCst) {
+			event_loop.exit();
+		}
+	}
+
+	fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+		if !self.shared.running.load(Ordering::SeqCst) {
+			event_loop.exit();
+		}
+	}
+
+	fn window_event(
+		&mut self,
+		_event_loop: &ActiveEventLoop,
+		_window_id: winit::window::WindowId,
+		_event: winit::event::WindowEvent,
+	) {
+	}
 }
 
 fn build_menu(shared: &Shared) -> Result<(Menu, MenuRefs), String> {
@@ -413,14 +518,16 @@ fn build_temp_icon() -> Result<Icon, String> {
 	for y in 0..h {
 		for x in 0..w {
 			let idx = (y * w + x) * 4;
-			let cx = x as i32 - 7;
-			let cy = y as i32 - 7;
-			let r2 = cx * cx + cy * cy;
 
-			if r2 <= 42 {
-				rgba[idx] = 46;
-				rgba[idx + 1] = 122;
-				rgba[idx + 2] = 246;
+			// 临时图标：简化音量波纹，保证在菜单栏有足够对比度。
+			let speaker_body = (x >= 2 && x <= 4) && (y >= 5 && y <= 10);
+			let wave_1 = (x == 7 && y >= 6 && y <= 9) || (x == 8 && (y == 5 || y == 10));
+			let wave_2 = (x == 10 && y >= 4 && y <= 11) || (x == 11 && (y == 3 || y == 12));
+
+			if speaker_body || wave_1 || wave_2 {
+				rgba[idx] = 0;
+				rgba[idx + 1] = 0;
+				rgba[idx + 2] = 0;
 				rgba[idx + 3] = 255;
 			} else {
 				rgba[idx] = 0;

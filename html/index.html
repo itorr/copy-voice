@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="zh-CN">
+	<head>
+		<meta charset="UTF-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+		<title>copy-voice | 复制即朗读</title>
+		<meta name="description" content="copy-voice：跨平台剪贴板复制朗读工具，支持 macOS、Windows、Linux。" />
+	</head>
+	<body>
+		<div class="bg-grid"></div>
+		<main class="container">
+			<header class="hero">
+				<p class="chip">Copy Voice</p>
+				<h1>复制就能朗读的桌面工具</h1>
+				<p class="subtitle">
+					跨平台 Rust 应用，托盘常驻，检测新剪贴板文本并自动朗读。
+				</p>
+				<div class="cta-row">
+					<a id="latestRelease" class="btn btn-primary" href="https://github.com/itorr/copy-voice/releases" target="_blank" rel="noreferrer">
+						查看最新版本
+					</a>
+					<a class="btn btn-secondary" href="https://github.com/itorr/copy-voice" target="_blank" rel="noreferrer">
+						GitHub 仓库
+					</a>
+				</div>
+			</header>
+
+			<section class="panel">
+				<div class="panel-header">
+					<h2>下载</h2>
+					<p id="releaseTag">正在获取最新发布...</p>
+				</div>
+				<div id="downloads" class="downloads"></div>
+			</section>
+
+			<section class="panel features">
+				<article>
+					<h3>托盘常驻</h3>
+					<p>在菜单栏或任务栏切换语言、引擎与朗读行为。</p>
+				</article>
+				<article>
+					<h3>新内容打断</h3>
+					<p>当新的剪贴板文本进入时，自动停止当前朗读并切换。</p>
+				</article>
+				<article>
+					<h3>配置持久化</h3>
+					<p>配置文件保存在程序同目录，开机启动由系统注册管理。</p>
+				</article>
+			</section>
+		</main>
+		<script type="module" src="/src/main.js"></script>
+	</body>
+</html>
