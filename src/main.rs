@@ -1,442 +1,721 @@
 use arboard::Clipboard;
+use auto_launch::{AutoLaunch, AutoLaunchBuilder};
 use reqwest::blocking::Client;
 use reqwest::header::{HeaderMap, HeaderValue, REFERER};
 use rodio::{Decoder, OutputStream, Sink};
+use serde::{Deserialize, Serialize};
+use std::fs;
 use std::io::{BufReader, Cursor, Write};
-use std::process;
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
+	atomic::{AtomicBool, AtomicU64, Ordering},
+	Arc, Mutex,
 };
 use std::thread;
 use std::time::Duration;
+use tray_icon::menu::{
+	CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu,
+};
+use tray_icon::{Icon, TrayIconBuilder};
 
 const POLL_INTERVAL_MS: u64 = 350;
+const OPEN_URL: &str = "https://copy-voice.magiconch.com/?from=shell";
+const CONFIG_FILE_NAME: &str = "copy-voice.config.json";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum Engine {
-    System,
-    Baidu,
+	System,
+	Baidu,
 }
 
-#[derive(Clone, Debug)]
-struct Config {
-    language: Option<String>,
-    engine: Engine,
-    baidu_voice: String,
-    single_line_only: bool,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum Language {
+	Chinese,
+	English,
+	Japanese,
+	Cantonese,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Settings {
+	language: Language,
+	engine: Engine,
+	single_line_only: bool,
+	auto_start: bool,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+struct PersistedSettings {
+	language: Language,
+	engine: Engine,
+	single_line_only: bool,
+}
+
+#[derive(Clone)]
+struct Shared {
+	settings: Arc<Mutex<Settings>>,
+	running: Arc<AtomicBool>,
+	restart_tick: Arc<AtomicU64>,
+	auto_launch: Arc<Mutex<Option<AutoLaunch>>>,
+}
+
+struct MenuRefs {
+	open_item: MenuItem,
+	lang_zh: CheckMenuItem,
+	lang_en: CheckMenuItem,
+	lang_ja: CheckMenuItem,
+	lang_yue: CheckMenuItem,
+	single_line_item: CheckMenuItem,
+	auto_start_item: CheckMenuItem,
+	engine_system: CheckMenuItem,
+	engine_baidu: CheckMenuItem,
+	restart_item: MenuItem,
+	quit_item: MenuItem,
 }
 
 enum Playback {
-    Process(Child),
-    BaiduAudio {
-        _stream: OutputStream,
-        sink: Sink,
-    },
+	Process(Child),
+	BaiduAudio {
+		_stream: OutputStream,
+		sink: Sink,
+	},
 }
 
 struct Speaker {
-    playback: Option<Playback>,
-    config: Config,
-    http_client: Client,
+	playback: Option<Playback>,
+	http_client: Client,
 }
 
 fn main() {
-    let config = match parse_args() {
-        Ok(config) => config,
-        Err(err) => {
-            eprintln!("参数错误: {err}");
-            print_help();
-            return;
-        }
-    };
+	let mut auto_builder = AutoLaunchBuilder::new();
+	let auto_launch = std::env::current_exe().ok().and_then(|exe| {
+		auto_builder
+			.set_app_name("copy-voice")
+			.set_app_path(exe.to_string_lossy().as_ref())
+			.set_use_launch_agent(true)
+			.build()
+			.ok()
+	});
 
-    let running = Arc::new(AtomicBool::new(true));
-    let running_for_handler = Arc::clone(&running);
+	let auto_enabled = auto_launch
+		.as_ref()
+		.and_then(|x| x.is_enabled().ok())
+		.unwrap_or(false);
 
-    if let Err(err) = ctrlc::set_handler(move || {
-        running_for_handler.store(false, Ordering::SeqCst);
-    }) {
-        eprintln!("注册 Ctrl+C 处理器失败: {err}");
-    }
+	let loaded = load_settings_from_file();
+	let shared = Shared {
+		settings: Arc::new(Mutex::new(Settings {
+			language: loaded.language,
+			engine: loaded.engine,
+			single_line_only: loaded.single_line_only,
+			auto_start: auto_enabled,
+		})),
+		running: Arc::new(AtomicBool::new(true)),
+		restart_tick: Arc::new(AtomicU64::new(0)),
+		auto_launch: Arc::new(Mutex::new(auto_launch)),
+	};
 
-    let mut clipboard = match Clipboard::new() {
-        Ok(clipboard) => clipboard,
-        Err(err) => {
-            eprintln!("初始化剪贴板失败: {err}");
-            return;
-        }
-    };
+	start_service_thread(shared.clone());
 
-    println!(
-        "copy-voice 已启动：引擎={:?}，{}，按 Ctrl+C 退出。",
-        config.engine,
-        if config.single_line_only {
-            "仅朗读非空单行"
-        } else {
-            "朗读非空文本"
-        }
-    );
-
-    let http_client = match Client::builder().timeout(Duration::from_secs(12)).build() {
-        Ok(client) => client,
-        Err(err) => {
-            eprintln!("初始化 HTTP 客户端失败: {err}");
-            return;
-        }
-    };
-
-    let mut speaker = Speaker {
-        playback: None,
-        config,
-        http_client,
-    };
-
-    let mut last_clipboard_text = String::new();
-
-    while running.load(Ordering::SeqCst) {
-        speaker.cleanup_finished();
-
-        if let Ok(current_text) = clipboard.get_text() {
-            let normalized = normalize_text(&current_text);
-
-            // 只要剪贴板内容变化，就先停止当前播放，确保可被打断。
-            if normalized != last_clipboard_text {
-                speaker.stop_current();
-                last_clipboard_text = normalized.clone();
-
-                if should_speak(&normalized, speaker.config.single_line_only) {
-                    match speaker.speak(&normalized) {
-                        Ok(()) => println!("朗读: {}", preview(&normalized, 40)),
-                        Err(err) => eprintln!("朗读失败: {err}"),
-                    }
-                }
-            }
-        }
-
-        thread::sleep(Duration::from_millis(POLL_INTERVAL_MS));
-    }
-
-    speaker.stop_current();
-    println!("copy-voice 已退出。");
+	if let Err(err) = run_tray(shared.clone()) {
+		eprintln!("托盘初始化失败: {err}");
+	}
 }
 
-fn parse_args() -> Result<Config, String> {
-    let mut config = Config {
-        language: None,
-        engine: Engine::System,
-        baidu_voice: String::from("normal"),
-        single_line_only: false,
-    };
+fn run_tray(shared: Shared) -> Result<(), String> {
+	let (tray_menu, refs) = build_menu(&shared)?;
+	let icon = build_temp_icon()?;
 
-    let mut args = std::env::args().skip(1);
+	let _tray_icon = TrayIconBuilder::new()
+		.with_menu(Box::new(tray_menu.clone()))
+		.with_tooltip("copy-voice")
+		.with_icon(icon)
+		.with_title("copy-voice")
+		.build()
+		.map_err(|e| e.to_string())?;
 
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--lang" | "-l" => {
-                let value = args
-                    .next()
-                    .ok_or_else(|| String::from("--lang/-l 需要一个语言值，例如 ja-JP"))?;
-                config.language = Some(value);
-            }
-            "--engine" => {
-                let value = args
-                    .next()
-                    .ok_or_else(|| String::from("--engine 需要 system 或 baidu"))?;
-                config.engine = parse_engine(&value)?;
-            }
-            "--baidu-voice" => {
-                let value = args
-                    .next()
-                    .ok_or_else(|| String::from("--baidu-voice 需要音色值，例如 normal"))?;
-                config.baidu_voice = parse_baidu_voice(&value)?;
-            }
-            "--single-line-only" => {
-                config.single_line_only = true;
-            }
-            "--help" | "-h" => {
-                print_help();
-                process::exit(0);
-            }
-            _ => {
-                return Err(format!("不支持的参数: {arg}"));
-            }
-        }
-    }
+	print_snapshot("托盘启动", &shared);
 
-    Ok(config)
+	while shared.running.load(Ordering::SeqCst) {
+		if let Ok(event) = MenuEvent::receiver().recv_timeout(Duration::from_millis(250)) {
+			handle_menu_event(&shared, &refs, event.id);
+		}
+	}
+
+	Ok(())
 }
 
-fn parse_engine(value: &str) -> Result<Engine, String> {
-    match value.to_ascii_lowercase().as_str() {
-        "system" => Ok(Engine::System),
-        "baidu" => Ok(Engine::Baidu),
-        _ => Err(format!("不支持的引擎: {value}（可选: system, baidu）")),
-    }
+fn build_menu(shared: &Shared) -> Result<(Menu, MenuRefs), String> {
+	let settings = *shared.settings.lock().map_err(|_| "读取设置失败".to_string())?;
+
+	let menu = Menu::new();
+
+	let open_item = MenuItem::new("复制朗读（打开 https://copy-voice.magiconch.com/?from=shell ）", true, None);
+	let sep1 = PredefinedMenuItem::separator();
+
+	let lang_zh = CheckMenuItem::new("中文", true, settings.language == Language::Chinese, None);
+	let lang_en = CheckMenuItem::new("英文", true, settings.language == Language::English, None);
+	let lang_ja = CheckMenuItem::new("日语", true, settings.language == Language::Japanese, None);
+	let lang_yue = CheckMenuItem::new("粤语", true, settings.language == Language::Cantonese, None);
+	let language_sub = Submenu::with_items(
+		"语言选择",
+		true,
+		&[
+			&lang_zh as &dyn IsMenuItem,
+			&lang_en as &dyn IsMenuItem,
+			&lang_ja as &dyn IsMenuItem,
+			&lang_yue as &dyn IsMenuItem,
+		],
+	)
+	.map_err(|e| e.to_string())?;
+
+	let single_line_item = CheckMenuItem::new("仅朗读单行", true, settings.single_line_only, None);
+	let auto_start_item = CheckMenuItem::new("开机启动", true, settings.auto_start, None);
+	let options_sub = Submenu::with_items(
+		"选项",
+		true,
+		&[
+			&single_line_item as &dyn IsMenuItem,
+			&auto_start_item as &dyn IsMenuItem,
+		],
+	)
+	.map_err(|e| e.to_string())?;
+
+	let engine_system = CheckMenuItem::new("系统", true, settings.engine == Engine::System, None);
+	let engine_baidu = CheckMenuItem::new("百度翻译", true, settings.engine == Engine::Baidu, None);
+	let engine_sub = Submenu::with_items(
+		"朗读引擎",
+		true,
+		&[
+			&engine_system as &dyn IsMenuItem,
+			&engine_baidu as &dyn IsMenuItem,
+		],
+	)
+	.map_err(|e| e.to_string())?;
+
+	let sep2 = PredefinedMenuItem::separator();
+	let restart_item = MenuItem::new("重启服务", true, None);
+	let sep3 = PredefinedMenuItem::separator();
+	let quit_item = MenuItem::new("退出", true, None);
+
+	menu
+		.append_items(&[
+			&open_item as &dyn IsMenuItem,
+			&sep1 as &dyn IsMenuItem,
+			&language_sub as &dyn IsMenuItem,
+			&options_sub as &dyn IsMenuItem,
+			&engine_sub as &dyn IsMenuItem,
+			&sep2 as &dyn IsMenuItem,
+			&restart_item as &dyn IsMenuItem,
+			&sep3 as &dyn IsMenuItem,
+			&quit_item as &dyn IsMenuItem,
+		])
+		.map_err(|e| e.to_string())?;
+
+	Ok((
+		menu,
+		MenuRefs {
+			open_item,
+			lang_zh,
+			lang_en,
+			lang_ja,
+			lang_yue,
+			single_line_item,
+			auto_start_item,
+			engine_system,
+			engine_baidu,
+			restart_item,
+			quit_item,
+		},
+	))
 }
 
-fn parse_baidu_voice(value: &str) -> Result<String, String> {
-    match value.to_ascii_lowercase().as_str() {
-        "soft" | "normal" | "bright" => Ok(value.to_ascii_lowercase()),
-        _ => Err(format!(
-            "不支持的百度音色: {value}（可选: soft, normal, bright）"
-        )),
-    }
+fn handle_menu_event(shared: &Shared, refs: &MenuRefs, event_id: tray_icon::menu::MenuId) {
+	if event_id == *refs.open_item.id() {
+		if let Err(err) = open::that(OPEN_URL) {
+			eprintln!("打开网页失败: {err}");
+		}
+		return;
+	}
+
+	if event_id == *refs.lang_zh.id() {
+		set_language(shared, refs, Language::Chinese);
+		return;
+	}
+	if event_id == *refs.lang_en.id() {
+		set_language(shared, refs, Language::English);
+		return;
+	}
+	if event_id == *refs.lang_ja.id() {
+		set_language(shared, refs, Language::Japanese);
+		return;
+	}
+	if event_id == *refs.lang_yue.id() {
+		set_language(shared, refs, Language::Cantonese);
+		return;
+	}
+
+	if event_id == *refs.engine_system.id() {
+		set_engine(shared, refs, Engine::System);
+		return;
+	}
+	if event_id == *refs.engine_baidu.id() {
+		set_engine(shared, refs, Engine::Baidu);
+		return;
+	}
+
+	if event_id == *refs.single_line_item.id() {
+		if let Ok(mut settings) = shared.settings.lock() {
+			settings.single_line_only = !settings.single_line_only;
+			refs.single_line_item.set_checked(settings.single_line_only);
+			save_settings_to_file(*settings);
+		}
+		print_snapshot("切换仅单行", shared);
+		return;
+	}
+
+	if event_id == *refs.auto_start_item.id() {
+		toggle_auto_start(shared, refs);
+		return;
+	}
+
+	if event_id == *refs.restart_item.id() {
+		shared.restart_tick.fetch_add(1, Ordering::SeqCst);
+		print_snapshot("重启服务", shared);
+		return;
+	}
+
+	if event_id == *refs.quit_item.id() {
+		shared.running.store(false, Ordering::SeqCst);
+	}
 }
 
-fn print_help() {
-    println!(
-        "copy-voice 用法:\n\n  copy-voice [选项]\n\n选项:\n  -l, --lang <语言代码>         指定语言，如 ja-JP\n      --engine <system|baidu>   选择朗读引擎，默认 system\n      --baidu-voice <音色>       百度音色: soft|normal|bright\n      --single-line-only         仅朗读非空单行\n  -h, --help                    查看帮助\n\n示例:\n  copy-voice --lang ja-JP --single-line-only\n  copy-voice --engine baidu --lang ja-JP --baidu-voice bright\n"
-    );
+fn set_language(shared: &Shared, refs: &MenuRefs, language: Language) {
+	if let Ok(mut settings) = shared.settings.lock() {
+		settings.language = language;
+		refs.lang_zh.set_checked(language == Language::Chinese);
+		refs.lang_en.set_checked(language == Language::English);
+		refs.lang_ja.set_checked(language == Language::Japanese);
+		refs.lang_yue.set_checked(language == Language::Cantonese);
+		save_settings_to_file(*settings);
+	}
+	print_snapshot("切换语言", shared);
 }
 
-fn normalize_text(text: &str) -> String {
-    text.trim().replace("\r\n", "\n")
+fn set_engine(shared: &Shared, refs: &MenuRefs, engine: Engine) {
+	if let Ok(mut settings) = shared.settings.lock() {
+		settings.engine = engine;
+		refs.engine_system.set_checked(engine == Engine::System);
+		refs.engine_baidu.set_checked(engine == Engine::Baidu);
+		save_settings_to_file(*settings);
+	}
+	print_snapshot("切换引擎", shared);
 }
 
-fn should_speak(text: &str, single_line_only: bool) -> bool {
-    if text.is_empty() {
-        return false;
-    }
+fn toggle_auto_start(shared: &Shared, refs: &MenuRefs) {
+	let enable_now = if let Ok(mut settings) = shared.settings.lock() {
+		settings.auto_start = !settings.auto_start;
+		settings.auto_start
+	} else {
+		false
+	};
 
-    if single_line_only {
-        return !text.contains('\n') && !text.contains('\r');
-    }
+	let mut final_value = enable_now;
+	if let Ok(guard) = shared.auto_launch.lock() {
+		if let Some(auto) = guard.as_ref() {
+			let result = if enable_now { auto.enable() } else { auto.disable() };
+			if let Err(err) = result {
+				eprintln!("切换开机启动失败: {err}");
+				final_value = !enable_now;
+			}
+		}
+	}
 
-    true
+	if let Ok(mut settings) = shared.settings.lock() {
+		settings.auto_start = final_value;
+		refs.auto_start_item.set_checked(final_value);
+	}
+
+	print_snapshot("切换开机启动", shared);
 }
 
-fn preview(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_string();
-    }
+fn print_snapshot(action: &str, shared: &Shared) {
+	if let Ok(settings) = shared.settings.lock() {
+		println!(
+			"[{action}] 语言={}, 引擎={}, 仅单行={}, 开机启动={}",
+			language_label(settings.language),
+			engine_label(settings.engine),
+			settings.single_line_only,
+			settings.auto_start
+		);
+	}
+}
 
-    text.chars().take(max_chars).collect::<String>() + "..."
+fn settings_file_path() -> PathBuf {
+	let base_dir = std::env::current_exe()
+		.ok()
+		.and_then(|p| p.parent().map(|x| x.to_path_buf()))
+		.or_else(|| std::env::current_dir().ok())
+		.unwrap_or_else(|| PathBuf::from("."));
+
+	base_dir.join(CONFIG_FILE_NAME)
+}
+
+fn load_settings_from_file() -> PersistedSettings {
+	let default_value = PersistedSettings {
+		language: Language::Japanese,
+		engine: Engine::System,
+		single_line_only: false,
+	};
+
+	let path = settings_file_path();
+	let content = match fs::read_to_string(&path) {
+		Ok(s) => s,
+		Err(_) => return default_value,
+	};
+
+	match serde_json::from_str::<PersistedSettings>(&content) {
+		Ok(v) => v,
+		Err(err) => {
+			eprintln!("读取配置文件失败，使用默认配置: {err}");
+			default_value
+		}
+	}
+}
+
+fn save_settings_to_file(settings: Settings) {
+	let persisted = PersistedSettings {
+		language: settings.language,
+		engine: settings.engine,
+		single_line_only: settings.single_line_only,
+	};
+
+	let path = settings_file_path();
+	let json = match serde_json::to_string_pretty(&persisted) {
+		Ok(v) => v,
+		Err(err) => {
+			eprintln!("序列化配置失败: {err}");
+			return;
+		}
+	};
+
+	if let Err(err) = fs::write(path, json) {
+		eprintln!("保存配置文件失败: {err}");
+	}
+}
+
+fn build_temp_icon() -> Result<Icon, String> {
+	let w = 16;
+	let h = 16;
+	let mut rgba = vec![0u8; w * h * 4];
+
+	for y in 0..h {
+		for x in 0..w {
+			let idx = (y * w + x) * 4;
+			let cx = x as i32 - 7;
+			let cy = y as i32 - 7;
+			let r2 = cx * cx + cy * cy;
+
+			if r2 <= 42 {
+				rgba[idx] = 46;
+				rgba[idx + 1] = 122;
+				rgba[idx + 2] = 246;
+				rgba[idx + 3] = 255;
+			} else {
+				rgba[idx] = 0;
+				rgba[idx + 1] = 0;
+				rgba[idx + 2] = 0;
+				rgba[idx + 3] = 0;
+			}
+		}
+	}
+
+	Icon::from_rgba(rgba, w as u32, h as u32).map_err(|e| e.to_string())
+}
+
+fn start_service_thread(shared: Shared) {
+	thread::spawn(move || {
+		let mut clipboard = match Clipboard::new() {
+			Ok(c) => c,
+			Err(err) => {
+				eprintln!("初始化剪贴板失败: {err}");
+				return;
+			}
+		};
+
+		let http_client = match Client::builder().timeout(Duration::from_secs(12)).build() {
+			Ok(c) => c,
+			Err(err) => {
+				eprintln!("初始化 HTTP 客户端失败: {err}");
+				return;
+			}
+		};
+
+		let mut speaker = Speaker {
+			playback: None,
+			http_client,
+		};
+		let mut last_text = String::new();
+		let mut local_restart = shared.restart_tick.load(Ordering::SeqCst);
+
+		while shared.running.load(Ordering::SeqCst) {
+			speaker.cleanup_finished();
+
+			let current_restart = shared.restart_tick.load(Ordering::SeqCst);
+			if current_restart != local_restart {
+				local_restart = current_restart;
+				last_text.clear();
+				speaker.stop_current();
+			}
+
+			if let Ok(raw_text) = clipboard.get_text() {
+				let text = normalize_text(&raw_text);
+				if text != last_text {
+					speaker.stop_current();
+					last_text = text.clone();
+
+					if let Ok(settings) = shared.settings.lock() {
+						if should_speak(&text, settings.single_line_only) {
+							let _ = speaker.speak(&text, *settings);
+						}
+					}
+				}
+			}
+
+			thread::sleep(Duration::from_millis(POLL_INTERVAL_MS));
+		}
+
+		speaker.stop_current();
+	});
 }
 
 impl Speaker {
-    fn speak(&mut self, text: &str) -> Result<(), String> {
-        self.playback = match self.config.engine {
-            Engine::System => Some(start_system_tts(text, self.config.language.as_deref())?),
-            Engine::Baidu => Some(start_baidu_tts(
-                &self.http_client,
-                text,
-                self.config.language.as_deref(),
-                &self.config.baidu_voice,
-            )?),
-        };
+	fn speak(&mut self, text: &str, settings: Settings) -> Result<(), String> {
+		self.playback = match settings.engine {
+			Engine::System => Some(start_system_tts(text, settings.language)?),
+			Engine::Baidu => Some(start_baidu_tts(&self.http_client, text, settings.language)?),
+		};
+		Ok(())
+	}
 
-        Ok(())
-    }
+	fn stop_current(&mut self) {
+		if let Some(playback) = self.playback.take() {
+			match playback {
+				Playback::Process(mut child) => {
+					let _ = child.kill();
+					let _ = child.wait();
+				}
+				Playback::BaiduAudio { sink, .. } => {
+					sink.stop();
+				}
+			}
+		}
+	}
 
-    fn stop_current(&mut self) {
-        if let Some(playback) = self.playback.take() {
-            match playback {
-                Playback::Process(mut child) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                }
-                Playback::BaiduAudio { sink, .. } => {
-                    sink.stop();
-                }
-            }
-        }
-    }
+	fn cleanup_finished(&mut self) {
+		if let Some(Playback::Process(child)) = self.playback.as_mut() {
+			match child.try_wait() {
+				Ok(Some(_)) => self.playback = None,
+				Ok(None) => {}
+				Err(_) => self.playback = None,
+			}
+		}
 
-    fn cleanup_finished(&mut self) {
-        if let Some(Playback::Process(child)) = self.playback.as_mut() {
-            match child.try_wait() {
-                Ok(Some(_)) => {
-                    self.playback = None;
-                }
-                Ok(None) => {}
-                Err(_) => {
-                    self.playback = None;
-                }
-            }
-        }
-
-        if let Some(Playback::BaiduAudio { sink, .. }) = self.playback.as_ref() {
-            if sink.empty() {
-                self.playback = None;
-            }
-        }
-    }
+		if let Some(Playback::BaiduAudio { sink, .. }) = self.playback.as_ref() {
+			if sink.empty() {
+				self.playback = None;
+			}
+		}
+	}
 }
 
-fn start_baidu_tts(
-    client: &Client,
-    text: &str,
-    language: Option<&str>,
-    baidu_voice: &str,
-) -> Result<Playback, String> {
-    let lan = to_baidu_lang(language);
-    let spd = baidu_voice_to_spd(baidu_voice);
-
-    let encoded_text = urlencoding::encode(text);
-    let query_lang = format!("{}2zh", lan);
-    let url = format!(
-        "https://fanyi.baidu.com/gettts?lan={lan}&text={encoded_text}&spd={spd}&source=web"
-    );
-
-    let referer_value = format!(
-        "https://fanyi.baidu.com/mtpe-individual/transText?query={encoded_text}&lang={query_lang}"
-    );
-
-    let mut headers = HeaderMap::new();
-    let referer = HeaderValue::from_str(&referer_value)
-        .map_err(|err| format!("构造 Referer 失败: {err}"))?;
-    headers.insert(REFERER, referer);
-
-    let response = client
-        .get(url)
-        .headers(headers)
-        .send()
-        .map_err(|err| format!("请求百度 TTS 失败: {err}"))?;
-
-    if !response.status().is_success() {
-        return Err(format!("百度 TTS 返回异常状态: {}", response.status()));
-    }
-
-    let bytes = response
-        .bytes()
-        .map_err(|err| format!("读取百度音频失败: {err}"))?;
-
-    let (_stream, stream_handle) =
-        OutputStream::try_default().map_err(|err| format!("初始化音频输出失败: {err}"))?;
-    let sink = Sink::try_new(&stream_handle).map_err(|err| format!("创建音频播放器失败: {err}"))?;
-
-    let cursor = Cursor::new(bytes.to_vec());
-    let source = Decoder::new(BufReader::new(cursor))
-        .map_err(|err| format!("解码百度音频失败: {err}"))?;
-
-    sink.append(source);
-    sink.play();
-
-    Ok(Playback::BaiduAudio { sink, _stream })
+fn normalize_text(text: &str) -> String {
+	text.trim().replace("\r\n", "\n")
 }
 
-fn baidu_voice_to_spd(voice: &str) -> u8 {
-    match voice {
-        "soft" => 2,
-        "normal" => 5,
-        "bright" => 8,
-        _ => 5,
-    }
+fn should_speak(text: &str, single_line_only: bool) -> bool {
+	if text.is_empty() {
+		return false;
+	}
+	if single_line_only {
+		return !text.contains('\n') && !text.contains('\r');
+	}
+	true
 }
 
-fn to_baidu_lang(language: Option<&str>) -> &'static str {
-    match language
-        .unwrap_or("ja-JP")
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "ja" | "ja-jp" => "jp",
-        "zh" | "zh-cn" | "zh-hans" => "zh",
-        "en" | "en-us" | "en-gb" => "en",
-        _ => "jp",
-    }
+fn language_label(language: Language) -> &'static str {
+	match language {
+		Language::Chinese => "中文",
+		Language::English => "英文",
+		Language::Japanese => "日语",
+		Language::Cantonese => "粤语",
+	}
+}
+
+fn engine_label(engine: Engine) -> &'static str {
+	match engine {
+		Engine::System => "系统",
+		Engine::Baidu => "百度翻译",
+	}
+}
+
+fn language_code(language: Language) -> &'static str {
+	match language {
+		Language::Chinese => "zh-CN",
+		Language::English => "en-US",
+		Language::Japanese => "ja-JP",
+		Language::Cantonese => "yue-HK",
+	}
+}
+
+fn start_baidu_tts(client: &Client, text: &str, language: Language) -> Result<Playback, String> {
+	let lan = baidu_lang(language);
+	let spd = 5;
+	let encoded_text = urlencoding::encode(text);
+	let query_lang = format!("{}2zh", lan);
+	let url = format!(
+		"https://fanyi.baidu.com/gettts?lan={lan}&text={encoded_text}&spd={spd}&source=web"
+	);
+	let referer_value = format!(
+		"https://fanyi.baidu.com/mtpe-individual/transText?query={encoded_text}&lang={query_lang}"
+	);
+
+	let mut headers = HeaderMap::new();
+	let referer = HeaderValue::from_str(&referer_value)
+		.map_err(|err| format!("构造 Referer 失败: {err}"))?;
+	headers.insert(REFERER, referer);
+
+	let response = client
+		.get(url)
+		.headers(headers)
+		.send()
+		.map_err(|err| format!("请求百度 TTS 失败: {err}"))?;
+	if !response.status().is_success() {
+		return Err(format!("百度 TTS 返回异常状态: {}", response.status()));
+	}
+
+	let bytes = response
+		.bytes()
+		.map_err(|err| format!("读取百度音频失败: {err}"))?;
+	let (_stream, stream_handle) =
+		OutputStream::try_default().map_err(|err| format!("初始化音频输出失败: {err}"))?;
+	let sink = Sink::try_new(&stream_handle).map_err(|err| format!("创建音频播放器失败: {err}"))?;
+	let cursor = Cursor::new(bytes.to_vec());
+	let source = Decoder::new(BufReader::new(cursor))
+		.map_err(|err| format!("解码百度音频失败: {err}"))?;
+	sink.append(source);
+	sink.play();
+
+	Ok(Playback::BaiduAudio {
+		_stream,
+		sink,
+	})
+}
+
+fn baidu_lang(language: Language) -> &'static str {
+	match language {
+		Language::Chinese => "zh",
+		Language::English => "en",
+		Language::Japanese => "jp",
+		Language::Cantonese => "cte",
+	}
 }
 
 fn run_with_stdin(program: &str, args: &[String], text: &str) -> Result<Child, String> {
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|err| format!("无法启动命令 `{program}`: {err}"))?;
+	let mut child = Command::new(program)
+		.args(args)
+		.stdin(Stdio::piped())
+		.stdout(Stdio::null())
+		.stderr(Stdio::null())
+		.spawn()
+		.map_err(|err| format!("无法启动命令 `{program}`: {err}"))?;
 
-    if let Some(stdin) = child.stdin.as_mut() {
-        stdin
-            .write_all(text.as_bytes())
-            .map_err(|err| format!("向 `{program}` 写入文本失败: {err}"))?;
-    }
+	if let Some(stdin) = child.stdin.as_mut() {
+		stdin
+			.write_all(text.as_bytes())
+			.map_err(|err| format!("向 `{program}` 写入文本失败: {err}"))?;
+	}
 
-    Ok(child)
+	Ok(child)
 }
 
-fn start_system_tts(text: &str, language: Option<&str>) -> Result<Playback, String> {
-    #[cfg(target_os = "macos")]
-    {
-        let mut args = Vec::new();
-        if let Some(lang) = language {
-            args.push(String::from("-v"));
-            args.push(macos_voice_from_language(lang));
-        }
-        args.push(String::from("-f"));
-        args.push(String::from("-"));
-        return run_with_stdin("say", &args, text).map(Playback::Process);
-    }
+fn start_system_tts(text: &str, language: Language) -> Result<Playback, String> {
+	let lang = language_code(language);
 
-    #[cfg(target_os = "windows")]
-    {
-        let escaped_lang = language.unwrap_or("").replace('\'', "''");
-        let script = format!(
-            "Add-Type -AssemblyName System.Speech; \
-$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; \
-$lang = '{escaped_lang}'; \
-if ($lang -ne '') {{ try {{ $ci = [System.Globalization.CultureInfo]::GetCultureInfo($lang); $s.SelectVoiceByHints([System.Speech.Synthesis.VoiceGender]::NotSet, [System.Speech.Synthesis.VoiceAge]::NotSet, 0, $ci) }} catch {{}} }}; \
-$s.Speak([Console]::In.ReadToEnd())"
-        );
-        let args = vec![
-            String::from("-NoProfile"),
-            String::from("-Command"),
-            script,
-        ];
-        return run_with_stdin("powershell", &args, text).map(Playback::Process);
-    }
+	#[cfg(target_os = "macos")]
+	{
+		let mut args = Vec::new();
+		args.push(String::from("-v"));
+		args.push(macos_voice_from_language(lang));
+		args.push(String::from("-f"));
+		args.push(String::from("-"));
+		return run_with_stdin("say", &args, text).map(Playback::Process);
+	}
 
-    #[cfg(target_os = "linux")]
-    {
-        let candidates: [(&str, &[&str]); 4] = [
-            ("spd-say", &["-w"]),
-            ("espeak-ng", &[]),
-            ("espeak", &[]),
-            ("festival", &["--tts"]),
-        ];
+	#[cfg(target_os = "windows")]
+	{
+		let escaped_lang = lang.replace('\'', "''");
+		let script = format!(
+			"Add-Type -AssemblyName System.Speech; \
++$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; \
++$ci = [System.Globalization.CultureInfo]::GetCultureInfo('{escaped_lang}'); \
++$s.SelectVoiceByHints([System.Speech.Synthesis.VoiceGender]::NotSet, [System.Speech.Synthesis.VoiceAge]::NotSet, 0, $ci); \
++$s.Speak([Console]::In.ReadToEnd())"
+		);
+		let args = vec![
+			String::from("-NoProfile"),
+			String::from("-Command"),
+			script,
+		];
+		return run_with_stdin("powershell", &args, text).map(Playback::Process);
+	}
 
-        let mut last_error = String::from("未找到可用语音引擎");
+	#[cfg(target_os = "linux")]
+	{
+		let candidates: [(&str, &[&str]); 4] = [
+			("spd-say", &["-w"]),
+			("espeak-ng", &[]),
+			("espeak", &[]),
+			("festival", &["--tts"]),
+		];
+		let mut last_error = String::from("未找到可用语音引擎");
 
-        for (program, base_args) in candidates {
-            let mut args: Vec<String> = base_args.iter().map(|arg| (*arg).to_string()).collect();
-            if let Some(lang) = language {
-                match program {
-                    "spd-say" => {
-                        args.push(String::from("-l"));
-                        args.push(lang.to_string());
-                    }
-                    "espeak-ng" | "espeak" => {
-                        args.push(String::from("-v"));
-                        args.push(lang.to_string());
-                    }
-                    _ => {}
-                }
-            }
+		for (program, base_args) in candidates {
+			let mut args: Vec<String> = base_args.iter().map(|x| (*x).to_string()).collect();
+			match program {
+				"spd-say" => {
+					args.push(String::from("-l"));
+					args.push(lang.to_string());
+				}
+				"espeak-ng" | "espeak" => {
+					args.push(String::from("-v"));
+					args.push(lang.to_string());
+				}
+				_ => {}
+			}
+			match run_with_stdin(program, &args, text) {
+				Ok(child) => return Ok(Playback::Process(child)),
+				Err(err) => last_error = err,
+			}
+		}
+		return Err(last_error);
+	}
 
-            match run_with_stdin(program, &args, text) {
-                Ok(child) => return Ok(Playback::Process(child)),
-                Err(err) => last_error = err,
-            }
-        }
-
-        return Err(last_error);
-    }
-
-    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-    {
-        let _ = (text, language);
-        Err(String::from("当前系统暂不支持自动朗读"))
-    }
+	#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+	{
+		let _ = (text, lang);
+		Err(String::from("当前系统暂不支持自动朗读"))
+	}
 }
 
 #[cfg(target_os = "macos")]
 fn macos_voice_from_language(language: &str) -> String {
-    match language.to_ascii_lowercase().as_str() {
-        "zh" | "zh-cn" | "zh-hans" => String::from("Tingting"),
-        "zh-tw" | "zh-hant" => String::from("Meijia"),
-        "ja" | "ja-jp" => String::from("Kyoko"),
-        _ => language.to_string(),
-    }
+	match language.to_ascii_lowercase().as_str() {
+		"zh-cn" => String::from("Tingting"),
+		"en-us" => String::from("Samantha"),
+		"ja-jp" => String::from("Kyoko"),
+		"yue-hk" => String::from("Sinji"),
+		_ => language.to_string(),
+	}
 }

@@ -4,14 +4,12 @@
 
 ## 功能说明
 
-- 监听系统剪贴板
-- 检测到新的非空文本后自动朗读
-- 支持通过参数指定朗读语言
-- 支持可选切换百度翻译音色（启动参数）
-- 支持可选仅朗读非空单行（启动参数）
-- 有新剪贴板文本进入时自动停止当前朗读并切换到新文本
-- 支持 macOS / Windows / Linux
-- 按 `Ctrl+C` 优雅退出
+- 托盘常驻，菜单控制全部功能
+- 新剪贴板文本进入时，自动停止当前朗读并切换
+- 语言切换：中文 / 英文 / 日语 / 粤语
+- 朗读引擎切换：系统 / 百度翻译
+- 选项切换：仅朗读单行、开机启动
+- 打开网页入口：`https://copy-voice.magiconch.com/?from=shell`
 
 ## 平台语音引擎
 
@@ -45,30 +43,6 @@ cargo build --release
 cargo run
 ```
 
-指定语言（示例为日语）：
-
-```bash
-cargo run -- --lang ja-JP
-```
-
-仅朗读非空单行：
-
-```bash
-cargo run -- --single-line-only
-```
-
-使用百度翻译语音并切换音色：
-
-```bash
-cargo run -- --engine baidu --lang ja-JP --baidu-voice bright
-```
-
-也支持短参数：
-
-```bash
-cargo run -- -l en-US
-```
-
 发布模式运行：
 
 ```bash
@@ -81,32 +55,31 @@ Windows 下：
 .\target\release\copy-voice.exe
 ```
 
-发布模式指定语言：
+启动后通过托盘菜单选择语言、引擎和选项。
 
-```bash
-./target/release/copy-voice --lang ja-JP
-```
+## 菜单结构
 
-发布模式使用百度音色：
+- 复制朗读（打开网页）
+- ----
+- 语言选择（可勾选，互斥单选）：中文 / 英文 / 日语 / 粤语
+- 选项（可勾选）：仅朗读单行、开机启动
+- 朗读引擎（可勾选，互斥单选）：系统 / 百度翻译
+- ----
+- 重启服务
+- ----
+- 退出
 
-```bash
-./target/release/copy-voice --engine baidu --lang ja-JP --baidu-voice soft
-```
+## 配置文件
 
-启动后复制任意文本即可朗读。
+- 配置文件名：`copy-voice.config.json`
+- 保存位置：程序同目录（可执行文件所在目录）
+- 持久化内容：语言、朗读引擎、仅朗读单行
+- 不持久化内容：开机启动
 
-## 语言参数说明
+开机启动通过系统机制管理：
 
-- 参数名：`--lang` 或 `-l`
-- 推荐格式：`zh-CN`、`en-US`、`ja-JP`
-- macOS 会将常用中文与日语代码自动映射为系统常见声音（如 `ja-JP -> Kyoko`）
-- Linux 的语言支持受已安装语音引擎和语音包影响
-
-## 启动参数说明
-
-- `--engine <system|baidu>`: 朗读引擎，默认 `system`
-- `--baidu-voice <soft|normal|bright>`: 百度音色档位（内部映射到 `spd`）
-- `--single-line-only`: 仅朗读非空单行文本
+- Windows: 当前用户注册表项
+- macOS: LaunchAgent
 
 ## 常见问题
 
